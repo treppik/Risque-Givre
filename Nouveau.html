@@ -261,7 +261,17 @@ function processWeather(data) {
   render();
 }
 
-// ---------- Évaluation du risque (point de rosée + nuages) ----------
+// ---------- Évaluation du risque ----------
+// Principe : on estime la température du PARE-BRISE (plus froide que l'air par ciel
+// dégagé et vent calme) et on vérifie que l'air est assez humide pour givrer.
+const REGLAGES_RISQUE = {
+  refroidissementMax: 2.5, // °C de refroidissement max du pare-brise (ciel clair, calme)
+  ventCalme: 5,            // km/h : en dessous, vent considéré comme calme
+  ventFort: 20,            // km/h : au-dessus, plus de refroidissement du pare-brise
+  alerteAirMax: -1,        // °C : température de l'air corrigée requise pour l'alerte
+  alerteNbPoints: 2        // nombre de prévisions horaires requises pour l'alerte
+};
+
 function cloudOf(item) {
   const d = item.data.instant.details;
   const n1 = item.data.next_1_hours && item.data.next_1_hours.details
@@ -269,30 +279,52 @@ function cloudOf(item) {
   return n1 !== undefined && n1 !== null ? n1 : d.cloud_area_fraction;
 }
 
-function assessRisk(forecast) {
+function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+
+// Niveau de risque pour une seule prévision horaire
+function pointLevel(item) {
+  const R = REGLAGES_RISQUE;
   const env = ENVIRONMENTS[currentEnv];
+  const d = item.data.instant.details;
+  const wind = d.wind_speed * 3.6;
+  let cloud = cloudOf(item);
+  if (cloud === undefined || cloud === null) cloud = 50;
+
+  const clear = clamp01(1 - cloud / 100);
+  const calm = clamp01(1 - (wind - R.ventCalme) / (R.ventFort - R.ventCalme));
+  const radiative = clear * calm; // 1 = nuit claire et calme, 0 = couvert ou venteux
+
+  // La correction d'environnement n'est pleinement valable que par nuit claire et calme
+  const k = 0.4 + 0.6 * radiative;
+  const airT = d.air_temperature + env.temp * k;
+  const hum = Math.max(1, Math.min(100, d.relative_humidity + env.hum * k));
+
+  // Température estimée du pare-brise
+  const surface = airT - R.refroidissementMax * radiative;
+
+  // Point de rosée (formule de Magnus), calculé à la température de l'air
+  const b = 17.27, c = 237.7;
+  const alpha = (b * airT) / (c + airT) + Math.log(hum / 100);
+  const dew = (c * alpha) / (b - alpha);
+
+  if (airT <= R.alerteAirMax && dew >= surface - 1) return 3;
+  if (airT <= 1.5 && surface <= 0 && dew >= surface - 1) return 2;
+  if (airT <= 3 && surface <= 1 && dew >= surface - 1.5) return 1;
+  return 0;
+}
+
+function assessRisk(forecast) {
+  const levels = forecast.map(pointLevel);
+  const count = function (min) {
+    return levels.filter(function (l) { return l >= min; }).length;
+  };
+  // L'alerte exige plusieurs prévisions consécutives (une seule si les données sont espacées)
+  const needed = forecast.length >= 3 ? REGLAGES_RISQUE.alerteNbPoints : 1;
+
   let level = 0;
-
-  forecast.forEach(function (item) {
-    const d = item.data.instant.details;
-    const temp = d.air_temperature + env.temp;
-    const hum = Math.min(100, d.relative_humidity + env.hum);
-    const wind = d.wind_speed * 3.6;
-
-    const b = 17.27, c = 237.7;
-    const alpha = (b * temp) / (c + temp) + Math.log(hum / 100);
-    const dew = (c * alpha) / (b - alpha);
-
-    const cloud = cloudOf(item);
-
-    if (temp <= 0 && dew >= temp - 1 && (cloud === undefined || cloud < 30)) {
-      level = 3;
-    } else if (temp <= 1 && dew >= temp - 2 && (cloud === undefined || cloud < 50)) {
-      level = Math.max(level, 2);
-    } else if (temp <= 2.5 && dew >= temp - 2 && wind <= 10 && (cloud === undefined || cloud < 70)) {
-      level = Math.max(level, 1);
-    }
-  });
+  if (count(3) >= needed) level = 3;
+  else if (count(2) >= 1) level = 2;
+  else if (count(1) >= 1) level = 1;
   return { level: level };
 }
 
